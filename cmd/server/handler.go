@@ -138,6 +138,7 @@ func (s *StorageServer) handleGetObject(w http.ResponseWriter, r *http.Request) 
 
 	w.Header().Set("ETag", metadata.ETag)
 	if metadata.SHA256 != "" {
+		w.Header().Set("Content-Type", metadata.ContentType)
 		w.Header().Set("X-Content-SHA256", metadata.SHA256)
 	}
 	http.ServeContent(w, r, "", metadata.LastModified, file)

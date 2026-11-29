@@ -154,6 +154,10 @@ demo: build
 crash-test: build
 	@bash ./scripts/crash_test.sh
 
+.PHONY: cli-test
+cli-test: build
+	@bash ./scripts/cli_smoke_test.sh
+
 # Help
 .PHONY: help
 help:
