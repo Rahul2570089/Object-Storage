@@ -4,8 +4,6 @@ A lightweight, file-based object storage server in Go, being built into a **self
 
 It comes with an HTTP API and an `aws s3`-style command-line client (`mb`, `rb`, `ls`, `cp`, `mv`, `rm`, `sync`, `cat`, `stat`). The storage engine is hardened for the things an archive tier must get right: **atomic writes, streaming I/O, integrity checksums, and crash safety**. The CLI verifies data end to end, so a corrupt transfer is caught instead of silently stored or restored.
 
-> **Status:** the storage engine, REST API, and CLI are working and tested. Compression, retention rules, metrics, and benchmarks are on the [roadmap](#roadmap). The API and CLI *mirror* S3's workflow but are intentionally **not** S3 wire-compatible (see [Limitations](#limitations)).
-
 ## Why this exists
 
 Observability platforms (log stores, metrics backends, trace stores) keep recent data on fast, expensive storage. After a few days that data is rarely queried, but it still has to be kept for debugging, audits, and retention policies. Keeping it all on the hot tier is the biggest driver of observability cost.
@@ -15,24 +13,6 @@ This project is the cheap tier behind it:
 - **Who it's for:** teams that want a simple, self-hosted archive for telemetry and test artifacts without running a full distributed object store.
 - **What it optimizes for:** correctness first (no partial or corrupt objects), then low operational overhead (a single static binary, plain files on disk).
 - **How it reduces cost:** moves old data to commodity disk, and `storage-cli sync` ships only new or changed files. Compression and automatic expiry are planned (see the roadmap).
-
-## Features
-
-| Area | Status |
-|---|---|
-| Bucket create, list, and delete (empty buckets only) | Done |
-| Object upload, download, `HEAD`, delete, list | Done |
-| `Range` requests (partial downloads) | Done (via `http.ServeContent`) |
-| Streaming upload and download (constant memory) | Done |
-| Atomic writes (temp file, fsync, rename) | Done |
-| MD5 ETag and SHA-256 recorded per object; stored `Content-Type` preserved | Done |
-| Size check on every read | Done |
-| Per-object locking for concurrent writers | Done |
-| Name validation (blocks path traversal) | Done |
-| Crash recovery (temp files cleaned on startup) | Done |
-| CLI: `mb`, `rb`, `ls`, `cp`, `mv`, `rm`, `sync`, `cat`, `stat` with `-r` and `--dryrun` | Done |
-| End-to-end integrity in the CLI (SHA-256 checked on every upload, download, and copy) | Done |
-| Authentication, compression, retention rules, metrics | Planned |
 
 ## Architecture
 
@@ -69,31 +49,15 @@ If anything fails or the process is killed mid-upload, the temp file is discarde
 - **Copy and move:** bytes are streamed from source to destination and verified on both sides. `mv` deletes the source only after the copy is verified, and refuses to move an object onto itself.
 - **Sync:** compares size first, and only when sizes match compares the local file's MD5 with the server's stored ETag, so a file is transferred only if it actually changed (including same-size edits).
 
-### Design decisions
-
-- **Temp files live outside `data/`.** A crash never leaves junk next to real objects, and `ListObjects` never sees in-flight uploads.
-- **Striped locks (256 `RWMutex`es keyed by a hash of bucket and key).** Only the short commit step is locked, so slow uploads don't block each other, and memory doesn't grow with the number of objects.
-- **MD5 *and* SHA-256.** MD5 is the ETag (cheap change detection for `sync`); SHA-256 is used for integrity checks.
-- **Metadata as sidecar JSON files.** Simple and easy to inspect. A real index would be needed for very large buckets.
-- **Folder semantics for recursive commands.** `rm -r logs` matches `logs` and `logs/...`, but never `logs2/...`. This is deliberately safer than raw string-prefix matching for destructive commands.
-
-## Requirements
-
-- Go **1.24 or later** (see `go.mod`)
-- `make` (optional; you can use `go build` directly)
-- Linux, macOS, or WSL recommended. Windows works for development; see the notes under [Testing](#testing).
 
 ## Quick start
 
 ```bash
-git clone https://github.com/Rahul2570089/Object-Storage.git
-cd Object-Storage
 make build
 ```
 
 This creates `build/storage-server` and `build/storage-cli`.
 
-> **Warning:** `make build` runs `make clean`, which deletes `./storage`. Don't run it in a directory whose data you want to keep. To rebuild without touching data, use `make server` or `make cli`.
 
 **Start the server** (port 8080, data in `./storage`):
 
@@ -101,7 +65,7 @@ This creates `build/storage-server` and `build/storage-cli`.
 ./build/storage-server
 ```
 
-**Use the CLI in another terminal:**
+**Use the CLI**
 
 ```bash
 ./build/storage-cli mb logs
@@ -132,7 +96,7 @@ Or run the scripted demo: `make demo`.
 
 Errors: `400` invalid bucket or key name, `404` bucket or object not found, `405` wrong method, `409` bucket not empty, `500` server error.
 
-**Examples with curl:**
+**Examples**
 
 ```bash
 curl -X PUT http://localhost:8080/buckets/logs
@@ -170,15 +134,6 @@ Global flags must come **before** the command. Default server: `http://localhost
 
 `cp`, `mv`, `rm`, and `sync` also accept `--dryrun` to show what would happen without changing anything.
 
-**Telling local paths from bucket paths**
-
-- A path is **local** if it starts with `./`, `../`, or `/`, or already exists on disk.
-- Otherwise it is a **bucket path**: `bucket/key`.
-- Prefix a bucket path with `s3://` to force it to be remote, for example `s3://bucket/key`. Use this for bucket-to-bucket copies (`storage-cli cp logs/a s3://archive/a`) or when a local directory happens to share a bucket's name. The `s3://` prefix is just a notation borrowed from the AWS CLI; there is no S3 protocol involved.
-
-**Prefix matching:** `ls` matches raw key prefixes, like `aws s3 ls`. Add a trailing slash (`ls logs/app/`) to list inside a folder. Recursive commands (`cp -r`, `mv -r`, `rm -r`, `sync`) treat the prefix as a folder.
-
-**Exit codes:** `0` success, `1` one or more operations failed, `2` usage error.
 
 ## On-disk format
 
@@ -260,26 +215,3 @@ scripts/
   cli_smoke.sh       end-to-end CLI test
 makefile
 ```
-
-## Limitations
-
-Stated up front, so nothing here is a surprise:
-
-- **Not S3 wire-compatible, by design.** The API is custom REST/JSON with its own CLI that mirrors the `aws s3` workflow. The `aws` CLI and the AWS SDKs will not work against it.
-- **Single node.** No replication or clustering. Next step: replication or erasure coding.
-- **No authentication or authorization.** Run it on a trusted network only.
-- **No encryption** at rest or in transit.
-- **No compression, retention rules, or metrics yet.**
-- **No multipart upload and no versioning.** Last writer wins on concurrent writes to one key.
-- **Listing is not paginated.** The server returns a whole bucket and the CLI filters by prefix, so very large buckets are slow to list.
-- **`sync` never deletes** files on the destination (there is no `--delete`), and transfers run one at a time.
-- **Objects written before checksums were added** have no recorded SHA-256, so downloads of those objects are not verified.
-- **File-per-key layout:** a key can't be both an object and a "folder" (e.g. `a` and `a/b`).
-
-## Roadmap
-
-- [x] **Week 1:** trustworthy engine: atomic writes, streaming, checksums, tests, crash test
-- [x] **Week 2:** CLI parity with `aws s3`: `rb`, `mv`, `sync`, recursive `cp`/`rm`/`ls`, `--dryrun`, end-to-end checksum verification
-- [ ] **Week 3:** zstd compression, per-bucket lifecycle (auto-expiry), Prometheus metrics
-- [ ] **Week 4:** archiver job: a Kubernetes CronJob that runs `storage-cli sync` to ship logs older than N days
-- [ ] **Week 5:** Docker and Helm packaging, reproducible benchmarks, cost model
