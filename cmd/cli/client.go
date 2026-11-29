@@ -89,6 +89,10 @@ func (c *CLI) Run(args []string) error {
 		return c.cat(commandArgs)
 	case "stat":
 		return c.stat(commandArgs)
+	case "du":
+		return c.du(commandArgs)
+	case "lifecycle":
+		return c.lifecycle(commandArgs)
 	case "version":
 		return c.showVersion()
 	case "help", "--help", "-h":
@@ -132,6 +136,12 @@ func (c *CLI) stat(args []string) error {
 	fmt.Printf("Content-Length: %s\n", resp.Header.Get("Content-Length"))
 	fmt.Printf("ETag: %s\n", resp.Header.Get("ETag"))
 	fmt.Printf("SHA-256: %s\n", resp.Header.Get("X-Content-SHA256"))
+	if stored := resp.Header.Get("X-Stored-Size"); stored != "" {
+		fmt.Printf("Stored-Size: %s\n", stored)
+	}
+	if comp := resp.Header.Get("X-Content-Compression"); comp != "" {
+		fmt.Printf("Compression: %s\n", comp)
+	}
 	fmt.Printf("Last-Modified: %s\n", resp.Header.Get("Last-Modified"))
 	return nil
 }
@@ -255,6 +265,11 @@ COMMANDS:
     sync <source> <dest>              Transfer only new or changed files (size + MD5 ETag)
     cat <bucket/object>               Print object content (SHA-256 verified)
     stat <bucket/object>              Show object information
+	du [bucket[/prefix]]              Show logical vs stored size and the compression ratio
+    lifecycle get <bucket>            Show a bucket's expiry rules
+    lifecycle add <bucket> <prefix|-> <after> [--id ID]
+                                      Expire objects under prefix after e.g. 7d, 36h, 30s
+    lifecycle rm <bucket> [id]        Remove one rule, or all rules
     version | help
 
     cp, mv, rm and sync also accept --dryrun to show what would happen.

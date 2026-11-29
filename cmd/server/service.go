@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 var (
@@ -25,8 +28,9 @@ var (
 )
 
 type Bucket struct {
-	Name    string    `json:"name"`
-	Created time.Time `json:"created"`
+	Name      string          `json:"name"`
+	Created   time.Time       `json:"created"`
+	Lifecycle []LifecycleRule `json:"lifecycle,omitempty"`
 }
 
 type ObjectStorage struct {
@@ -35,6 +39,8 @@ type ObjectStorage struct {
 	tmpDir      string
 	locks       [256]sync.RWMutex
 	bucketMu    sync.RWMutex
+	lifecycleMu sync.Mutex
+	opts        StorageOptions
 }
 
 type ObjectMetadata struct {
@@ -44,9 +50,22 @@ type ObjectMetadata struct {
 	ETag         string    `json:"etag"`
 	SHA256       string    `json:"sha256"`
 	LastModified time.Time `json:"last_modified"`
+	StoredSize   int64     `json:"stored_size"`
+	Compression  string    `json:"compression,omitempty"`
+}
+
+func (m *ObjectMetadata) storedSize() int64 {
+	if m.Compression == "" {
+		return m.Size
+	}
+	return m.StoredSize
 }
 
 func NewObjectStorage(baseDir string) *ObjectStorage {
+	return NewObjectStorageWithOptions(baseDir, DefaultOptions())
+}
+
+func NewObjectStorageWithOptions(baseDir string, opts StorageOptions) *ObjectStorage {
 	dataDir := filepath.Join(baseDir, "data")
 	metadataDir := filepath.Join(baseDir, "metadata")
 	tmpDir := filepath.Join(baseDir, "tmp")
@@ -59,6 +78,7 @@ func NewObjectStorage(baseDir string) *ObjectStorage {
 		dataDir:     dataDir,
 		metadataDir: metadataDir,
 		tmpDir:      tmpDir,
+		opts:        opts,
 	}
 
 	if entries, err := os.ReadDir(s.tmpDir); err == nil {
@@ -72,6 +92,12 @@ func NewObjectStorage(baseDir string) *ObjectStorage {
 func (storage *ObjectStorage) CreateBucket(bucketName string) error {
 	if !validBucket(bucketName) {
 		return ErrInvalidName
+	}
+
+	if storage.bucketExists(bucketName) {
+		if _, err := os.Stat(filepath.Join(storage.metadataDir, bucketName+".json")); err == nil {
+			return nil
+		}
 	}
 
 	bucketDir := filepath.Join(storage.dataDir, bucketName)
@@ -97,6 +123,13 @@ func (storage *ObjectStorage) PutObject(bucketName, objectKey string, data io.Re
 
 	objectPath := filepath.Join(storage.dataDir, bucketName, objectKey)
 
+	br := bufio.NewReaderSize(data, sampleSize)
+	head, err := br.Peek(sampleSize)
+	if err != nil && err != io.EOF {
+		return nil, fmt.Errorf("failed to read object data: %w", err)
+	}
+	compress := storage.opts.Compression && shouldCompress(contentType, objectKey, head)
+
 	tempFile, err := os.CreateTemp(storage.tmpDir, "upload-*")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
@@ -104,13 +137,39 @@ func (storage *ObjectStorage) PutObject(bucketName, objectKey string, data io.Re
 	defer os.Remove(tempFile.Name()) // no-op after a successful rename
 	defer tempFile.Close()
 
-	md5h, sha := md5.New(), sha256.New()
-	size, err := io.Copy(io.MultiWriter(tempFile, md5h, sha), data)
+	var sink io.Writer = tempFile
+	var enc *zstd.Encoder
+	encClosed := false
+	if compress {
+		enc, err = zstd.NewWriter(tempFile, zstd.WithEncoderLevel(storage.opts.ZstdLevel), zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil, fmt.Errorf("failed to start compression: %w", err)
+		}
+		sink = enc
+	}
+	defer func() { // runs before the temp-file defers
+		if enc != nil && !encClosed {
+			enc.Close()
+		}
+	}()
+
+	md5h, sha := md5.New(), sha256.New() // hashes see the ORIGINAL bytes
+	size, err := io.Copy(io.MultiWriter(md5h, sha, sink), br)
 	if err != nil {
 		return nil, fmt.Errorf("failed to write object data: %w", err)
 	}
+	if enc != nil {
+		encClosed = true
+		if err := enc.Close(); err != nil {
+			return nil, fmt.Errorf("failed to finish compression: %w", err)
+		}
+	}
 	if err := tempFile.Sync(); err != nil {
 		return nil, fmt.Errorf("failed to sync data object data: %w", err)
+	}
+	info, err := tempFile.Stat()
+	if err != nil {
+		return nil, err
 	}
 	if err := tempFile.Close(); err != nil {
 		return nil, err
@@ -119,10 +178,14 @@ func (storage *ObjectStorage) PutObject(bucketName, objectKey string, data io.Re
 	metadata := &ObjectMetadata{
 		Key:          objectKey,
 		Size:         size,
+		StoredSize:   info.Size(),
 		ContentType:  contentType,
 		ETag:         hex.EncodeToString(md5h.Sum(nil)),
 		SHA256:       hex.EncodeToString(sha.Sum(nil)),
 		LastModified: time.Now(),
+	}
+	if compress {
+		metadata.Compression = compressionZstd
 	}
 
 	storage.bucketMu.RLock()
@@ -149,10 +212,12 @@ func (storage *ObjectStorage) PutObject(bucketName, objectKey string, data io.Re
 		return nil, fmt.Errorf("failed to save metadata: %w", err)
 	}
 
+	ingestedLogical.Add(float64(metadata.Size))
+	ingestedStored.Add(float64(metadata.StoredSize))
 	return metadata, nil
 }
 
-func (storage *ObjectStorage) GetObject(bucketName, objectKey string) (*os.File, *ObjectMetadata, error) {
+func (storage *ObjectStorage) GetObject(bucketName, objectKey string) (io.ReadSeekCloser, *ObjectMetadata, error) {
 	if !validBucket(bucketName) || !validKey(objectKey) {
 		return nil, nil, ErrInvalidName
 	}
@@ -181,11 +246,20 @@ func (storage *ObjectStorage) GetObject(bucketName, objectKey string) (*os.File,
 		file.Close()
 		return nil, nil, err
 	}
-	if info.Size() != metadata.Size {
+	if info.Size() != metadata.storedSize() {
 		file.Close()
+		checksumFailures.WithLabelValues("size").Inc()
 		return nil, nil, ErrCorrupt
 	}
-	return file, metadata, nil
+	switch metadata.Compression {
+	case "":
+		return file, metadata, nil
+	case compressionZstd:
+		return newZstdReadSeeker(file, metadata.Size), metadata, nil
+	default:
+		file.Close()
+		return nil, nil, fmt.Errorf("unsupported compression %q", metadata.Compression)
+	}
 }
 
 func (storage *ObjectStorage) DeleteBucket(bucketName string) error {
@@ -246,9 +320,13 @@ func (storage *ObjectStorage) Verify(bucketName, objectKey string) error {
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, file); err != nil {
+		if errors.Is(err, ErrCorrupt) {
+			return fmt.Errorf("%w: %v", ErrChecksumMismatch, err)
+		}
 		return err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != metadata.SHA256 {
+		checksumFailures.WithLabelValues("verify").Inc()
 		return ErrChecksumMismatch
 	}
 	return nil
@@ -261,7 +339,10 @@ func (storage *ObjectStorage) DeleteObject(bucketName, objectKey string) error {
 	mu := storage.lockFor(bucketName, objectKey)
 	mu.Lock()
 	defer mu.Unlock()
+	return storage.removeObjectFiles(bucketName, objectKey)
+}
 
+func (storage *ObjectStorage) removeObjectFiles(bucketName, objectKey string) error {
 	metadataPath := filepath.Join(storage.metadataDir, bucketName, objectKey+".json")
 	if err := storage.Remove(metadataPath); err != nil && !storage.IsNotExist(err) {
 		return fmt.Errorf("failed to delete metadata: %w", err)
@@ -365,6 +446,11 @@ func (storage *ObjectStorage) loadObjectMetadata(bucketName string, objectKey st
 	if err != nil {
 		return nil, err
 	}
+
+	if metadata.Compression == "" {
+		metadata.StoredSize = metadata.Size
+	}
+
 	return &metadata, nil
 }
 

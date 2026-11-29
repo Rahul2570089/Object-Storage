@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -16,11 +17,20 @@ func NewStorageServer(storage *ObjectStorage) *StorageServer {
 }
 
 func (s *StorageServer) handleBucket(w http.ResponseWriter, r *http.Request) {
-	bucketName := strings.TrimPrefix(r.URL.Path, "/buckets/")
-	if bucketName == "" {
+	rest := strings.TrimPrefix(r.URL.Path, "/buckets/")
+	if rest == "" {
 		http.Error(w, "Bucket name required", http.StatusBadRequest)
 		return
 	}
+	if name, sub, ok := strings.Cut(rest, "/"); ok {
+		if sub == "lifecycle" {
+			s.handleLifecycle(w, r, name)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	bucketName := rest
 
 	switch r.Method {
 	case http.MethodPut:
@@ -50,6 +60,61 @@ func (s *StorageServer) handleBucket(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		w.Header().Set("Allow", "PUT, DELETE")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeLifecycleError(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, ErrInvalidName), errors.Is(err, ErrInvalidLifecycle):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, ErrBucketNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	default:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+	return true
+}
+
+func (s *StorageServer) handleLifecycle(w http.ResponseWriter, r *http.Request, bucketName string) {
+	switch r.Method {
+	case http.MethodGet:
+		rules, err := s.storage.GetBucketLifecycle(bucketName)
+		if writeLifecycleError(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusOK, LifecycleConfig{Rules: rules})
+	case http.MethodPut:
+		var cfg LifecycleConfig
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+		dec.DisallowUnknownFields() // catch typos like "expire_days"
+		if err := dec.Decode(&cfg); err != nil {
+			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if writeLifecycleError(w, s.storage.SetBucketLifecycle(bucketName, cfg.Rules)) {
+			return
+		}
+		rules, err := s.storage.GetBucketLifecycle(bucketName)
+		if writeLifecycleError(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusOK, LifecycleConfig{Rules: rules})
+	case http.MethodDelete:
+		if writeLifecycleError(w, s.storage.SetBucketLifecycle(bucketName, nil)) {
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.Header().Set("Allow", "GET, PUT, DELETE")
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
 }
@@ -141,6 +206,12 @@ func (s *StorageServer) handleGetObject(w http.ResponseWriter, r *http.Request) 
 		w.Header().Set("Content-Type", metadata.ContentType)
 		w.Header().Set("X-Content-SHA256", metadata.SHA256)
 	}
+
+	w.Header().Set("X-Stored-Size", strconv.FormatInt(metadata.storedSize(), 10))
+	if metadata.Compression != "" {
+		w.Header().Set("X-Content-Compression", metadata.Compression)
+	}
+
 	http.ServeContent(w, r, "", metadata.LastModified, file)
 }
 

@@ -31,11 +31,20 @@ type ObjectInfo struct {
 	ETag         string    `json:"etag"`
 	SHA256       string    `json:"sha256"`
 	LastModified time.Time `json:"last_modified"`
+	StoredSize   int64     `json:"stored_size"`
+	Compression  string    `json:"compression"`
 }
 
 type remotePath struct {
 	Bucket string
 	Key    string // may be empty (bucket root) or a prefix
+}
+
+func (o ObjectInfo) stored() int64 {
+	if o.Compression == "" || o.StoredSize == 0 {
+		return o.Size
+	}
+	return o.StoredSize
 }
 
 func (r remotePath) String() string {

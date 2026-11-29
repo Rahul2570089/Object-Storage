@@ -410,3 +410,132 @@ func TestClassifyPair(t *testing.T) {
 		t.Errorf("existing local path should be the source: %+v %+v %v", s, d, err)
 	}
 }
+
+func TestParseExpire(t *testing.T) {
+	good := map[string]time.Duration{
+		"30d": 30 * 24 * time.Hour, "1d": 24 * time.Hour, "36h": 36 * time.Hour,
+		"90m": 90 * time.Minute, "30s": 30 * time.Second, " 7d ": 7 * 24 * time.Hour,
+	}
+	for in, want := range good {
+		if got, err := parseExpire(in); err != nil || got != want {
+			t.Errorf("parseExpire(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "d", "0d", "-3d", "1.5d", "soon", "0s", "-1h"} {
+		_, err := parseExpire(in)
+		var ue *usageError
+		if !errors.As(err, &ue) {
+			t.Errorf("parseExpire(%q) should be a usage error, got %v", in, err)
+		}
+	}
+}
+
+func TestSummarizeAndRatio(t *testing.T) {
+	objs := []ObjectInfo{
+		{Key: "a.log", Size: 1000, StoredSize: 100, Compression: "zstd"},
+		{Key: "b.gz", Size: 500}, // stored as-is, no stored_size reported
+		{Key: "c.log", Size: 500, StoredSize: 400, Compression: "zstd"},
+	}
+	s := summarize(objs)
+	if s.Objects != 3 || s.Compressed != 2 || s.Logical != 2000 || s.Stored != 1000 {
+		t.Fatalf("summary = %+v", s)
+	}
+	if s.ratio() != "2.00x" || s.saved() != "50.0%" {
+		t.Fatalf("ratio=%s saved=%s", s.ratio(), s.saved())
+	}
+	if e := summarize(nil); e.ratio() != "-" || e.saved() != "-" {
+		t.Fatalf("empty summary should print dashes, got %s %s", e.ratio(), e.saved())
+	}
+}
+
+// lifecycleFake implements just /buckets/logs/lifecycle.
+type lifecycleFake struct {
+	mu    sync.Mutex
+	rules []lifecycleRule
+}
+
+func (f *lifecycleFake) get() []lifecycleRule {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]lifecycleRule(nil), f.rules...)
+}
+
+func (f *lifecycleFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.URL.Path != "/buckets/logs/lifecycle" {
+		http.Error(w, "bucket not found", http.StatusNotFound)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodPut:
+		if r.Method == http.MethodPut {
+			var cfg lifecycleConfig
+			if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			f.rules = cfg.Rules
+		}
+		rules := f.rules
+		if rules == nil {
+			rules = []lifecycleRule{}
+		}
+		json.NewEncoder(w).Encode(lifecycleConfig{Rules: rules})
+	case http.MethodDelete:
+		f.rules = nil
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func TestLifecycleCommands(t *testing.T) {
+	f := &lifecycleFake{}
+	ts := httptest.NewServer(f)
+	defer ts.Close()
+	c := NewCLI(&Config{ServerUrl: ts.URL, Quiet: true})
+
+	run := func(args ...string) error { return c.lifecycle(args) }
+
+	if err := run("add", "logs", "app/", "7d"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.get()) != 1 || f.get()[0].ID != "expire-app-7d" || f.get()[0].Prefix != "app/" ||
+		f.get()[0].ExpireAfter != (7*24*time.Hour).String() {
+		t.Fatalf("rules = %+v", f.get())
+	}
+
+	// Same id again replaces instead of duplicating.
+	if err := run("add", "logs", "app/", "7d"); err != nil || len(f.get()) != 1 {
+		t.Fatalf("re-adding must be idempotent: %v %+v", err, f.get())
+	}
+	if err := run("add", "logs", "-", "36h", "--id", "everything"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.get()) != 2 || f.get()[1].ID != "everything" || f.get()[1].Prefix != "" {
+		t.Fatalf("whole-bucket rule: %+v", f.get())
+	}
+
+	if err := run("rm", "logs", "nope"); err == nil || !strings.Contains(err.Error(), "no rule") {
+		t.Fatalf("removing an unknown rule should fail, got %v", err)
+	}
+	if err := run("rm", "logs", "everything"); err != nil || len(f.get()) != 1 {
+		t.Fatalf("rm one: %v %+v", err, f.get())
+	}
+	if err := run("rm", "logs"); err != nil || len(f.get()) != 0 {
+		t.Fatalf("rm all: %v %+v", err, f.get())
+	}
+
+	if err := run("add", "nobucket", "a/", "1d"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing bucket: %v", err)
+	}
+	if err := run("get", "nobucket"); err == nil {
+		t.Fatal("get on a missing bucket should fail")
+	}
+
+	for _, args := range [][]string{nil, {"bogus"}, {"add", "logs", "a/"}, {"add", "logs", "a/", "soon"}, {"get"}} {
+		var ue *usageError
+		if err := run(args...); !errors.As(err, &ue) {
+			t.Errorf("lifecycle %v should be a usage error, got %v", args, err)
+		}
+	}
+}

@@ -158,6 +158,10 @@ crash-test: build
 cli-test: build
 	@bash ./scripts/cli_smoke_test.sh
 
+.PHONY: lifecycle-demo
+lifecycle-demo: build
+	@bash ./scripts/cli_lifecycle_test.sh
+
 # Help
 .PHONY: help
 help:
