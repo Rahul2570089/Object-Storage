@@ -21,7 +21,7 @@ all: build
 
 # Build all binaries
 .PHONY: build
-build: clean
+build:
 	@echo "Building binaries..."
 	@mkdir -p $(BUILD_DIR)
 	$(GOBUILD) -o $(BUILD_DIR)/$(SERVER_BINARY) -v ./cmd/server
@@ -62,6 +62,9 @@ clean:
 	@echo "Cleaning..."
 	$(GOCLEAN)
 	rm -rf $(BUILD_DIR)
+
+.PHONY: clean-data
+clean-data:
 	rm -rf ./storage
 
 # Run tests
@@ -126,9 +129,9 @@ quick-start: build
 .PHONY: demo
 demo: build
 	@echo "Running demo..."
-	@echo "1. Starting server in background..."
-	@./$(BUILD_DIR)/$(SERVER_BINARY) &
-	@SERVER_PID=$$!; \
+	@DATA=$$(mktemp -d); \
+	./$(BUILD_DIR)/$(SERVER_BINARY) -data "$$DATA" & \
+	SERVER_PID=$$!; \
 	sleep 2; \
 	echo "2. Creating bucket..."; \
 	./$(BUILD_DIR)/$(CLI_BINARY) mb demo-bucket; \
@@ -148,6 +151,7 @@ demo: build
 	echo "9. Cleaning up..."; \
 	rm -f test-file.txt downloaded.txt; \
 	kill $$SERVER_PID; \
+	rm -rf "$$DATA"; \
 	echo "Demo complete!"
 
 .PHONY: crash-test

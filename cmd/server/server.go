@@ -74,11 +74,14 @@ func main() {
 		Handler:           metricsMiddleware(newMux(server)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	done := make(chan struct{})
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		srv.Shutdown(shutdownCtx)
+		close(done)
 	}()
 
 	log.Printf("Object storage server starting on %s (data: %s, compression: %s, lifecycle every %s)",
@@ -96,4 +99,5 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal("Server failed to start:", err)
 	}
+	<-done
 }
