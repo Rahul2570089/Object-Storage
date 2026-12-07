@@ -166,6 +166,10 @@ cli-test: build
 lifecycle-demo: build
 	@bash ./scripts/cli_lifecycle_test.sh
 
+.PHONY: archive-test
+archive-test: build
+	@bash ./scripts/archive_test.sh
+
 # Help
 .PHONY: help
 help:

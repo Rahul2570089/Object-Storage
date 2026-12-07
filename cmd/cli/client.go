@@ -263,6 +263,7 @@ COMMANDS:
     mv [-r] <source> <dest>           Copy, then delete the source (only if the copy verified)
     rm [-r] <bucket/key|prefix>       Delete an object, or everything under a prefix with -r
     sync <source> <dest>              Transfer only new or changed files (size + MD5 ETag)
+    sync [--min-age D] [--remove-source] <dir> <bucket/prefix>   Archive: upload files older than D, then delete them locally
     cat <bucket/object>               Print object content (SHA-256 verified)
     stat <bucket/object>              Show object information
 	du [bucket[/prefix]]              Show logical vs stored size and the compression ratio

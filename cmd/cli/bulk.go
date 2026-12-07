@@ -469,6 +469,10 @@ func (c *CLI) planRecursive(src, dst endpoint, move bool) ([]job, error) {
 // sync transfers only files that are missing or differ in size or MD5. It
 // never deletes anything.
 func (c *CLI) sync(args []string) error {
+	so, args, err := splitSyncFlags(args)
+	if err != nil {
+		return err
+	}
 	o, rest, err := parseOpts(args)
 	if err != nil {
 		return err
@@ -476,18 +480,23 @@ func (c *CLI) sync(args []string) error {
 	if len(rest) != 2 {
 		return usagef("usage: storage-cli sync [--dryrun] <dir> <bucket/prefix>  |  <bucket/prefix> <dir>")
 	}
+	if so.removeSource && !so.minAgeSet {
+		return usagef("--remove-source needs --min-age, so files still being written are never deleted (use --min-age 0s to allow any file)")
+	}
 	src, dst, err := classifyPair(rest[0], rest[1])
 	if err != nil {
 		return err
 	}
 
-	var jobs []job
-	skipped := 0
+	var plan syncPlan
 	switch {
 	case src.local != "" && dst.remote != nil:
-		jobs, skipped, err = c.planSyncUp(src.local, *dst.remote)
+		plan, err = c.planSyncUpWith(src.local, *dst.remote, so)
 	case src.remote != nil && dst.local != "":
-		jobs, skipped, err = c.planSyncDown(*src.remote, dst.local)
+		if so.minAgeSet || so.removeSource {
+			return usagef("--min-age and --remove-source only apply when syncing a local directory to a bucket")
+		}
+		plan.jobs, plan.skipped, err = c.planSyncDown(*src.remote, dst.local)
 	default:
 		return usagef("sync needs one local directory and one bucket path")
 	}
@@ -495,63 +504,20 @@ func (c *CLI) sync(args []string) error {
 		return err
 	}
 
-	c.infof("sync: %d to transfer, %d already up to date\n", len(jobs), skipped)
-	return c.runJobs(jobs, o.dryRun)
+	msg := fmt.Sprintf("sync: %d to transfer, %d already up to date", len(plan.jobs)-plan.removals, plan.skipped)
+	if so.minAge > 0 {
+		msg += fmt.Sprintf(", %d too new (modified less than %s ago)", plan.tooNew, so.minAge)
+	}
+	if so.removeSource {
+		msg += fmt.Sprintf(", %d already archived (local copy to remove)", plan.removals)
+	}
+	c.infof("%s\n", msg)
+	return c.runJobs(plan.jobs, o.dryRun)
 }
 
 func (c *CLI) planSyncUp(localDir string, dst remotePath) ([]job, int, error) {
-	if !isDir(localDir) {
-		return nil, 0, usagef("'%s' is not a directory", localDir)
-	}
-	remoteObjs, err := c.fetchUnder(dst)
-	if err != nil {
-		return nil, 0, err
-	}
-	existing := make(map[string]ObjectInfo, len(remoteObjs))
-	for _, ob := range remoteObjs {
-		existing[relTo(ob.Key, dst.Key)] = ob
-	}
-
-	var jobs []job
-	skipped := 0
-	err = filepath.WalkDir(localDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			c.errorf("warning: skipping non-regular file %s\n", p)
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(localDir, p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		target := remotePath{dst.Bucket, joinKey(dst.Key, rel)}
-
-		if ob, ok := existing[rel]; ok {
-			same, herr := sameContent(p, fi.Size(), ob)
-			if herr != nil {
-				jobs = append(jobs, failJob("upload: "+p, herr))
-				return nil
-			}
-			if same {
-				skipped++
-				c.debugf("skip: %s (unchanged)\n", p)
-				return nil
-			}
-		}
-		jobs = append(jobs, c.uploadJob(p, target, false))
-		return nil
-	})
-	return jobs, skipped, err
+	plan, err := c.planSyncUpWith(localDir, dst, syncOpts{})
+	return plan.jobs, plan.skipped, err
 }
 
 func (c *CLI) planSyncDown(src remotePath, localDir string) ([]job, int, error) {
