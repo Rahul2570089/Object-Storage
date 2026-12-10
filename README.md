@@ -1,217 +1,167 @@
 # Object-Storage
 
-A lightweight, file-based object storage server in Go, being built into a **self-hosted cold-storage tier for observability data** (logs, traces, metric snapshots).
+A simple, self-hosted storage server in Go for keeping old data cheap.
 
-It comes with an HTTP API and an `aws s3`-style command-line client (`mb`, `rb`, `ls`, `cp`, `mv`, `rm`, `sync`, `cat`, `stat`). The storage engine is hardened for the things an archive tier must get right: **atomic writes, streaming I/O, integrity checksums, and crash safety**. The CLI verifies data end to end, so a corrupt transfer is caught instead of silently stored or restored.
+It stores files on a normal disk, compresses them automatically, and deletes them when they get too old. It comes with a small command-line tool (`storage-cli`) that works like `aws s3`.
 
-## Why this exists
+## Why
 
-Observability platforms (log stores, metrics backends, trace stores) keep recent data on fast, expensive storage. After a few days that data is rarely queried, but it still has to be kept for debugging, audits, and retention policies. Keeping it all on the hot tier is the biggest driver of observability cost.
+Log and monitoring systems keep recent data on fast, expensive storage. After a few days, that data is rarely read but still has to be kept. This project is the cheap place to put it.
 
-This project is the cheap tier behind it:
+What it does:
 
-- **Who it's for:** teams that want a simple, self-hosted archive for telemetry and test artifacts without running a full distributed object store.
-- **What it optimizes for:** correctness first (no partial or corrupt objects), then low operational overhead (a single static binary, plain files on disk).
-- **How it reduces cost:** moves old data to commodity disk, and `storage-cli sync` ships only new or changed files. Compression and automatic expiry are planned (see the roadmap).
-
-## Architecture
-
-```
- storage-cli / curl
-            |  HTTP
-            v
-   [ HTTP handlers ]        cmd/server/handler.go
-            |
-            v
-   [ Storage engine ]       cmd/server/service.go
-     stream -> checksum -> temp file -> fsync -> rename -> metadata
-            |
-            v
-   [ Local disk ]
-     storage/data/       object bytes
-     storage/metadata/   one JSON file per object and bucket
-     storage/tmp/        in-flight uploads (wiped on startup)
-```
-
-### How a write works
-
-1. The request body is streamed into a temp file in `storage/tmp/`. MD5 and SHA-256 are computed in the same pass, so memory use stays constant regardless of object size.
-2. The temp file is `fsync`ed, so the bytes are on disk before the object becomes visible.
-3. Under a per-object lock, the temp file is atomically `rename`d into `storage/data/<bucket>/<key>`. The parent directory is then fsynced (skipped on Windows, which has no directory fsync).
-4. The metadata JSON is written last, also via temp file and rename. **An object exists only once its metadata does**, so a crash during upload never leaves a visible partial object.
-
-If anything fails or the process is killed mid-upload, the temp file is discarded and the previous version of the object (if any) is untouched.
-
-### How the CLI keeps data safe
-
-- **Upload:** the file is streamed with a known length while its SHA-256 is computed; the server's reported SHA-256 must match, or the command fails.
-- **Download:** data goes to a temp file next to the destination and is renamed into place only after its SHA-256 matches the server's `X-Content-SHA256` header. A corrupt or interrupted download never creates or overwrites the destination file.
-- **Copy and move:** bytes are streamed from source to destination and verified on both sides. `mv` deletes the source only after the copy is verified, and refuses to move an object onto itself.
-- **Sync:** compares size first, and only when sizes match compares the local file's MD5 with the server's stored ETag, so a file is transferred only if it actually changed (including same-size edits).
-
+- **Compresses data** — logs and text shrink a lot, so the same disk holds more.
+- **Deletes old data on a schedule** — set a rule like "delete objects older than 30 days" per bucket.
+- **Never loses data to crashes** — uploads are written safely, so a crash mid-upload can't leave a broken file.
+- **Checks every byte** — every upload gets a SHA-256 fingerprint; downloads are checked against it.
+- **One binary, no database** — just files on disk. Easy to run, easy to back up.
 
 ## Quick start
 
 ```bash
 make build
+./build/storage-server          # starts on port 8080, data in ./storage
 ```
 
-This creates `build/storage-server` and `build/storage-cli`.
+Server options:
 
+```
+./build/storage-server -addr :9090 -data /var/lib/storage \
+    -compression zstd -zstd-level default -lifecycle-interval 1h
+```
 
-**Start the server** (port 8080, data in `./storage`):
+`-compression none` turns compression off. `-lifecycle-interval 0` turns off the background expiry job.
+
+## Using the CLI
 
 ```bash
-./build/storage-server
+./build/storage-cli mb logs                          # create a bucket
+./build/storage-cli cp app.log logs/app/app.log       # upload a file
+./build/storage-cli ls logs                           # list objects
+./build/storage-cli cat logs/app/app.log              # print a file
+./build/storage-cli stat logs/app/app.log             # file details
+./build/storage-cli du logs                           # how much space is really used
+./build/storage-cli cp -r logs/app ./restore          # download a whole folder
 ```
 
-**Use the CLI**
+Paths look like `bucket/key` or `s3://bucket/key`. Run `storage-cli help` for everything.
+
+## Archiving old logs
+
+The main use case: move log files off the machine that writes them, into cheap storage.
 
 ```bash
-./build/storage-cli mb logs
-./build/storage-cli cp app.log logs/app/app.log
-./build/storage-cli ls logs/app/
-./build/storage-cli sync ./var/log/app logs/app        # only new or changed files
-./build/storage-cli cp -r logs/app ./restore           # restore a whole prefix
-./build/storage-cli stat logs/app/app.log
+./build/storage-cli sync --min-age 24h --remove-source /var/log/app s3://logs/app
 ```
 
-Or run the scripted demo: `make demo`.
+This uploads every file not modified in the last 24 hours, checks the copy, then deletes the local file. Files still being written are left alone. Safe to run every hour from cron, running it twice does nothing the second time.
+
+`scripts/archive-logs.sh` wraps this for cron:
+
+```bash
+LOG_DIR=/var/log/app DEST=logs/app MIN_AGE=24h \
+  STORAGE_SERVER=http://storage.internal:8080 \
+  ./scripts/archive-logs.sh
+```
+
+Then tell the server to eventually delete the archived copies:
+
+```bash
+./build/storage-cli lifecycle add logs app/ 2160h    # delete after 90 days
+```
+
+`--remove-source` needs `--min-age` on purpose: it makes sure a file that's still being written can never be deleted by mistake.
 
 ## HTTP API
 
-| Method | Endpoint | Description | Success |
-|---|---|---|---|
-| `PUT` | `/buckets/{name}` | Create a bucket | `201` |
-| `DELETE` | `/buckets/{name}` | Delete an empty bucket | `204` (`409` if not empty) |
-| `GET` | `/buckets` | List buckets | `200` |
-| `PUT` | `/objects/{bucket}/{key}` | Upload an object (key may contain `/`) | `200` + metadata JSON |
-| `GET` | `/objects/{bucket}/{key}` | Download an object (supports `Range`) | `200` / `206` |
-| `HEAD` | `/objects/{bucket}/{key}` | Object headers only | `200` |
-| `DELETE` | `/objects/{bucket}/{key}` | Delete an object | `204` |
-| `GET` | `/objects/{bucket}` | List objects in a bucket (`[]` if empty) | `200` |
-| `GET` | `/health` | Health check | `200` |
+| Method | Endpoint | Does what |
+|---|---|---|
+| `PUT` | `/buckets/{name}` | Create a bucket |
+| `DELETE` | `/buckets/{name}` | Delete an empty bucket |
+| `GET` | `/buckets` | List buckets |
+| `GET/PUT/DELETE` | `/buckets/{name}/lifecycle` | Get, set, or clear expiry rules |
+| `PUT` | `/objects/{bucket}/{key}` | Upload a file |
+| `GET` | `/objects/{bucket}/{key}` | Download a file (supports `Range`) |
+| `HEAD` | `/objects/{bucket}/{key}` | Headers only |
+| `DELETE` | `/objects/{bucket}/{key}` | Delete a file |
+| `GET` | `/objects/{bucket}` | List files in a bucket |
+| `GET` | `/health` | Health check |
+| `GET` | `/metrics` | Prometheus metrics |
 
-`GET` and `HEAD` on an object return `Content-Type` (as stored), `ETag` (MD5), and `X-Content-SHA256`.
-
-Errors: `400` invalid bucket or key name, `404` bucket or object not found, `405` wrong method, `409` bucket not empty, `500` server error.
-
-**Examples**
+Example:
 
 ```bash
 curl -X PUT http://localhost:8080/buckets/logs
-
-curl -X PUT -H "Content-Type: application/gzip" \
-     --data-binary @app-2026-11-21.log.gz \
-     http://localhost:8080/objects/logs/app/2026-11-21.log.gz
-
-curl -I http://localhost:8080/objects/logs/app/2026-11-21.log.gz
-
-# first 1 KB only
-curl -H "Range: bytes=0-1023" http://localhost:8080/objects/logs/app/2026-11-21.log.gz -o part.bin
+curl --data-binary @app.log -H "Content-Type: text/plain" \
+     http://localhost:8080/objects/logs/app/app.log
+curl http://localhost:8080/objects/logs/app/app.log
 ```
 
-## CLI reference
+## Lifecycle rules
+
+A rule says: "objects under this prefix expire N time after upload." Time is a Go duration — `2160h` is 90 days.
+
+```bash
+storage-cli lifecycle get logs                          # show rules
+storage-cli lifecycle add logs app/ 720h                # expire app/ after 30 days
+storage-cli lifecycle add logs - 8760h --id yearly      # expire everything after a year
+storage-cli lifecycle rm logs yearly                    # remove one rule
+storage-cli lifecycle rm logs                           # remove all rules
+```
+
+The server checks rules every `--lifecycle-interval` (1 hour by default). If two rules match a file, the shorter one wins. Before deleting, it checks the file wasn't rewritten since the scan started.
+
+Or set rules directly over HTTP:
+
+```bash
+curl -X PUT -H "Content-Type: application/json" \
+     -d '{"rules":[{"id":"30d","prefix":"app/","expire_after":"720h"}]}' \
+     http://localhost:8080/buckets/logs/lifecycle
+```
+
+## Compression
+
+On upload, the server peeks at the first bytes and decides whether compressing is worth it. It skips things that are already compressed (gzip, zip, images, video, PDFs) and anything that doesn't shrink in a trial run.
+
+On download, compressed files are decompressed automatically — callers always see the original bytes. `storage-cli du` shows the real savings:
 
 ```
-storage-cli [--server URL] [--verbose|-v] [--quiet|-q] COMMAND [ARGS...]
+NAME  OBJECTS  COMPRESSED  LOGICAL SIZE  STORED SIZE  RATIO  SAVED
+logs  42       40          1.2GB         180MB        6.8x   85.0%
 ```
 
-Global flags must come **before** the command. Default server: `http://localhost:8080`.
+## Metrics
 
-| Command | Description | Example |
-|---|---|---|
-| `mb <bucket>` | Create a bucket | `storage-cli mb logs` |
-| `rb <bucket>` | Remove an empty bucket | `storage-cli rb logs` |
-| `ls [-r] [bucket[/prefix]]` | List buckets, or objects (`-r`: recursive, flat) | `storage-cli ls -r logs/app` |
-| `cp [-r] <src> <dst>` | Upload, download, or copy between buckets | `storage-cli cp -r ./dir logs/dir` |
-| `mv [-r] <src> <dst>` | Copy, then delete the source (only if the copy verified) | `storage-cli mv logs/a.log s3://old/a.log` |
-| `rm [-r] <bucket/key or prefix>` | Delete an object, or everything under a prefix | `storage-cli rm -r logs/app` |
-| `sync <src> <dst>` | Transfer only new or changed files (size, then MD5) | `storage-cli sync ./logs logs/app` |
-| `cat <bucket/key>` | Print an object (SHA-256 verified) | `storage-cli cat logs/a.log` |
-| `stat <bucket/key>` | Show object headers, including SHA-256 | `storage-cli stat logs/a.log` |
-| `version`, `help` | Version and usage | |
+`GET /metrics` gives Prometheus metrics: request counts and latencies, bytes received vs bytes stored, objects expired, and corruption detected. Point Prometheus or Grafana at it.
 
-`cp`, `mv`, `rm`, and `sync` also accept `--dryrun` to show what would happen without changing anything.
-
-
-## On-disk format
+## Where files live
 
 ```
 storage/
-  data/<bucket>/<key>              object bytes
-  metadata/<bucket>.json           bucket metadata
-  metadata/<bucket>/<key>.json     object metadata
-  tmp/                             in-flight uploads (cleared at startup)
+  data/<bucket>/<key>       the files (compressed where it helps)
+  metadata/<bucket>.json    bucket info, including its lifecycle rules
+  metadata/<bucket>/<key>.json   info about each file
+  tmp/                      files being uploaded right now (wiped on startup)
 ```
 
-Object metadata:
+Each file's info records its original size, stored size, SHA-256, MD5, and whether it was compressed.
 
-```json
-{
-  "key": "app/2026-11-21.log.gz",
-  "size": 1048576,
-  "content_type": "application/gzip",
-  "etag": "md5-hex",
-  "sha256": "sha256-hex",
-  "last_modified": "2026-11-21T06:32:10Z"
-}
-```
-
-## Testing
+## Tests
 
 ```bash
-make test            # or: go test ./...
-go test -race ./...  # recommended on Linux/macOS/WSL
-make cli-test        # real CLI against a real server (27 checks)
-make crash-test      # kill -9 the server mid-upload, restart, verify
+make test            # Go unit tests
+make cli-test        # CLI against a real server
+make crash-test      # kill the server mid-upload, verify nothing is corrupt
+make lifecycle-demo  # compression + expiry + metrics, end to end
+make archive-test    # the archiver workflow, end to end
 ```
 
-**Server unit tests** cover:
+The last three need Linux, macOS, or WSL (they use `kill`, `dd`, `awk`). On Windows the directory-fsync step is skipped, so crash durability is only fully covered on Linux/macOS.
 
-- Upload/download round trip with SHA-256 verification
-- A failed upload leaves no object and no temp files; a failed overwrite leaves the previous version intact
-- Detection of silent data corruption (flipped bits, same size)
-- 20 concurrent writers to one key never leave data and metadata disagreeing
-- Bucket deletion (refused while non-empty, leaves data intact, name reusable afterwards)
-- Stored `Content-Type` and `X-Content-SHA256` returned on `GET` and `HEAD`
-
-**CLI unit tests** run against an in-memory fake server and cover:
-
-- Round trips with spaces and `#` in keys, and empty files
-- A corrupt download is rejected and never touches an existing file or leaves temp files
-- A server-side hash mismatch fails an upload or copy; `mv` keeps the source when the copy fails
-- `mv` onto itself is refused; `rm -r logs/app` never touches `logs/app2`
-- `sync` transfers only changes, including same-size content changes
-- Path classification and option parsing
-
-**The end-to-end script** (`scripts/cli_smoke.sh`) drives the built CLI against a real server: uploads, recursive copy, sync, move, dry runs, deliberate on-disk corruption, and bucket removal.
-
-The **crash test** (`scripts/crash_test.sh`) starts the server, streams a ~500 MB upload at a limited rate, `kill -9`s the server partway through, restarts it, and checks that the object returns `404` and no temp files remain.
-
-Notes:
-
-- Run `make cli-test` and `make crash-test` on Linux, macOS, or WSL. The scripts use `kill`, `head`, `dd`, and `/tmp`.
-- Windows has no directory fsync, so on Windows the directory-sync step is skipped. Durability against power loss is only fully covered on Linux and macOS.
-
-## Project layout
+## Layout
 
 ```
-cmd/
-  server/
-    server.go        routing and startup
-    handler.go       HTTP handlers
-    service.go       storage engine (ObjectStorage)
-    helper.go        validation, locks, atomic file helpers
-    server_test.go   engine unit tests
-    bucket_test.go   bucket deletion and handler tests
-  cli/
-    client.go        entry point, flags, mb/rb/cat/stat, help
-    bulk.go          ls, cp, mv, rm, sync
-    remote.go        HTTP transfers and integrity checks
-    cli_test.go      CLI tests (fake server)
-scripts/
-  crash_test.sh      crash-injection test
-  cli_smoke.sh       end-to-end CLI test
-makefile
+cmd/server/    the server (API, storage engine, compression, lifecycle, metrics)
+cmd/cli/       the storage-cli tool
+scripts/       test scripts and the cron archiver
 ```
